@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Crypto EMA Dashboard</title>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect } = React;
+
+        // Calculate EMA
+        const calculateEMA = (data, period) => {
+            if (data.length < period) return null;
+            
+            const multiplier = 2 / (period + 1);
+            let ema = data.slice(0, period).reduce((sum, val) => sum + val, 0) / period;
+            
+            for (let i = period; i < data.length; i++) {
+                ema = (data[i] - ema) * multiplier + ema;
+            }
+            
+            return ema;
+        };
+
+        // Fetch candlestick data from multiple exchanges (Binance Spot -> Binance Futures -> Bybit -> OKX -> KuCoin)
+        const fetchKlines = async (symbol, interval, limit = 100) => {
+            
+            // Map intervals to different exchange formats
+            const intervalMap = {
+                binance: { '15m': '15m', '1h': '1h', '4h': '4h', '1d': '1d', '1w': '1w' },
+                bybit: { '15m': '15', '1h': '60', '4h': '240', '1d': 'D', '1w': 'W' },
+                okx: { '15m': '15m', '1h': '1H', '4h': '4H', '1d': '1D', '1w': '1W' },
+                kucoin: { '15m': '15min', '1h': '1hour', '4h': '4hour', '1d': '1day', '1w': '1week' }
+            };
+
+            // Convert symbol format for different exchanges
+            const getBybitSymbol = (sym) => sym; // ETHBTC -> ETHBTC
+            const getOkxSymbol = (sym) => {
+                // ETHBTC -> ETH-BTC, ETHUSDT -> ETH-USDT
+                if (sym.endsWith('USDT')) return sym.replace('USDT', '-USDT');
+                if (sym.endsWith('BTC')) return sym.replace('BTC', '-BTC');
+                return sym;
+            };
+            const getKucoinSymbol = (sym) => {
+                // ETHBTC -> ETH-BTC, ETHUSDT -> ETH-USDT
+                if (sym.endsWith('USDT')) return sym.replace('USDT', '-USDT');
+                if (sym.endsWith('BTC')) return sym.replace('BTC', '-BTC');
+                return sym;
+            };
+
+            // 1. Try Binance Spot API first
+            try {
+                const spotUrl = `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
+                const spotResponse = await fetch(spotUrl);
+                
+                if (spotResponse.ok) {
+                    const data = await spotResponse.json();
+                    if (Array.isArray(data) && data.length > 0) {
+                        return data.map(candle => parseFloat(candle[4]));
+                    }
+                }
+            } catch (error) { /* Continue to next */ }
+
+            // 2. Try Binance USDT-M Futures API
+            try {
+                const futuresUrl = `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
+                const futuresResponse = await fetch(futuresUrl);
+                
+                if (futuresResponse.ok) {
+                    const data = await futuresResponse.json();
+                    if (Array.isArray(data) && data.length > 0) {
+                        console.log(`${symbol} ${interval} loaded from Binance Futures`);
+                        return data.map(candle => parseFloat(candle[4]));
+                    }
+                }
+            } catch (error) { /* Continue to next */ }
+
+            // 3. Try Bybit API
+            try {
+                const bybitSymbol = getBybitSymbol(symbol);
+                const bybitInterval = intervalMap.bybit[interval];
+                const bybitUrl = `https://api.bybit.com/v5/market/kline?category=spot&symbol=${bybitSymbol}&interval=${bybitInterval}&limit=${limit}`;
+                const bybitResponse = await fetch(bybitUrl);
+                
+                if (bybitResponse.ok) {
+                    const data = await bybitResponse.json();
+                    if (data.result && data.result.list && data.result.list.length > 0) {
+                        console.log(`${symbol} ${interval} loaded from Bybit`);
+                        // Bybit returns [timestamp, open, high, low, close, volume, turnover]
+                        return data.result.list.map(candle => parseFloat(candle[4])).reverse();
+                    }
+                }
+            } catch (error) { /* Continue to next */ }
+
+            // 4. Try OKX API
+            try {
+                const okxSymbol = getOkxSymbol(symbol);
+                const okxInterval = intervalMap.okx[interval];
+                const okxUrl = `https://www.okx.com/api/v5/market/candles?instId=${okxSymbol}&bar=${okxInterval}&limit=${limit}`;
+                const okxResponse = await fetch(okxUrl);
+                
+                if (okxResponse.ok) {
+                    const data = await okxResponse.json();
+                    if (data.data && data.data.length > 0) {
+                        console.log(`${symbol} ${interval} loaded from OKX`);
+                        // OKX returns [timestamp, open, high, low, close, volume, ...]
+                        return data.data.map(candle => parseFloat(candle[4])).reverse();
+                    }
+                }
+            } catch (error) { /* Continue to next */ }
+
+            // 5. Try KuCoin API
+            try {
+                const kucoinSymbol = getKucoinSymbol(symbol);
+                const kucoinInterval = intervalMap.kucoin[interval];
+                const kucoinUrl = `https://api.kucoin.com/api/v1/market/candles?type=${kucoinInterval}&symbol=${kucoinSymbol}&limit=${limit}`;
+                const kucoinResponse = await fetch(kucoinUrl);
+                
+                if (kucoinResponse.ok) {
+                    const data = await kucoinResponse.json();
+                    if (data.data && data.data.length > 0) {
+                        console.log(`${symbol} ${interval} loaded from KuCoin`);
+                        // KuCoin returns [timestamp, open, close, high, low, volume, amount]
+                        return data.data.map(candle => parseFloat(candle[2])).reverse();
+                    }
+                }
+            } catch (error) { /* Continue to next */ }
+
+            console.error(`Failed to fetch ${symbol} ${interval} from all exchanges`);
+            return null;
+        };
+
+        // Detect market structure (higher highs/lows or lower highs/lows)
+        const detectMarketStructure = (closes) => {
+            if (closes.length < 20) return 'insufficient data';
+            
+            // Get recent swing points (last 20 candles)
+            const recent = closes.slice(-20);
+            const peaks = [];
+            const troughs = [];
+            
+            // Find peaks and troughs
+            for (let i = 2; i < recent.length - 2; i++) {
+                // Peak: higher than surrounding candles
+                if (recent[i] > recent[i-1] && recent[i] > recent[i-2] && 
+                    recent[i] > recent[i+1] && recent[i] > recent[i+2]) {
+                    peaks.push({ index: i, value: recent[i] });
+                }
+                // Trough: lower than surrounding candles
+                if (recent[i] < recent[i-1] && recent[i] < recent[i-2] && 
+                    recent[i] < recent[i+1] && recent[i] < recent[i+2]) {
+                    troughs.push({ index: i, value: recent[i] });
+                }
+            }
+            
+            // Need at least 2 peaks and 2 troughs for structure analysis
+            if (peaks.length < 2 || troughs.length < 2) {
+                return 'consolidation';
+            }
+            
+            // Check for uptrend (higher highs and higher lows)
+            const lastTwoPeaks = peaks.slice(-2);
+            const lastTwoTroughs = troughs.slice(-2);
+            
+            const higherHighs = lastTwoPeaks[1].value > lastTwoPeaks[0].value;
+            const higherLows = lastTwoTroughs[1].value > lastTwoTroughs[0].value;
+            
+            const lowerHighs = lastTwoPeaks[1].value < lastTwoPeaks[0].value;
+            const lowerLows = lastTwoTroughs[1].value < lastTwoTroughs[0].value;
+            
+            if (higherHighs && higherLows) return 'uptrend';
+            if (lowerHighs && lowerLows) return 'downtrend';
+            
+            return 'consolidation';
+        };
+        
+        // Calculate RSI
+        const calculateRSI = (closes, period = 14) => {
+            if (closes.length < period + 1) return null;
+            
+            let gains = 0;
+            let losses = 0;
+            
+            // Calculate initial average gain/loss
+            for (let i = closes.length - period; i < closes.length; i++) {
+                const change = closes[i] - closes[i - 1];
+                if (change > 0) gains += change;
+                else losses += Math.abs(change);
+            }
+            
+            const avgGain = gains / period;
+            const avgLoss = losses / period;
+            
+            if (avgLoss === 0) return 100;
+            
+            const rs = avgGain / avgLoss;
+            const rsi = 100 - (100 / (1 + rs));
+            
+            return rsi;
+        };
+
+        // Calculate EMA signal and market structure for a timeframe
+        const calculateSignal = async (symbol, interval) => {
+            console.log(`Calculating signal for ${symbol} ${interval}`);
+            const closes = await fetchKlines(symbol, interval, 100);
+            
+            if (!closes || closes.length < 21) {
+                console.warn(`Insufficient data for ${symbol} ${interval}: ${closes?.length || 0} candles`);
+                return { 
+                    ema12: null, 
+                    ema21: null, 
+                    signal: 'gray',
+                    structure: 'N/A',
+                    rsi: null,
+                    trend: 'N/A'
+                };
+            }
+            
+            const ema12 = calculateEMA(closes, 12);
+            const ema21 = calculateEMA(closes, 21);
+            const rsi = calculateRSI(closes, 14);
+            const structure = detectMarketStructure(closes);
+            
+            const signal = ema12 > ema21 ? 'green' : 'red';
+            
+            // Determine overall trend
+            let trend = 'N/A';
+            if (signal === 'green' && structure === 'uptrend') {
+                trend = 'Strong Uptrend';
+            } else if (signal === 'green' && structure === 'consolidation') {
+                trend = 'Bullish Consolidation';
+            } else if (signal === 'red' && structure === 'downtrend') {
+                trend = 'Strong Downtrend';
+            } else if (signal === 'red' && structure === 'consolidation') {
+                trend = 'Bearish Consolidation';
+            } else if (signal === 'green' && structure === 'downtrend') {
+                trend = 'Weakening Downtrend';
+            } else if (signal === 'red' && structure === 'uptrend') {
+                trend = 'Weakening Uptrend';
+            } else {
+                trend = structure.charAt(0).toUpperCase() + structure.slice(1);
+            }
+            
+            console.log(`${symbol} ${interval}: EMA12=${ema12?.toFixed(2)}, EMA21=${ema21?.toFixed(2)}, Signal=${signal}, Structure=${structure}, RSI=${rsi?.toFixed(2)}`);
+            
+            return { ema12, ema21, signal, structure, rsi, trend };
+        };
+
+        const CryptoEMADashboard = () => {
+            const [pairs, setPairs] = useState([
+                'BTCUSDT',
+                '---DIVIDER---',
+                'ETHUSDT', 'ETHBTC',
+                'ONDOUSDT', 'ONDOBTC',
+                'SOLUSDT', 'SOLBTC',
+                'BNBUSDT', 'BNBBTC',
+                'PUMPUSDT', 'PUMPBTC',
+                'ICPUSDT', 'ICPBTC',
+                'ENAUSDT', 'ENABTC',
+                'GLMUSDT', 'GLMBTC',
+                'AVAXUSDT', 'AVAXBTC',
+                'TRXUSDT', 'TRXBTC',
+                'HYPEUSDT', 'HYPEBTC',
+                'MUSDT', 'MBTC',
+                'API3USDT', 'API3BTC',
+                'ASTERUSDT', 'ASTERBTC',
+                'CRVUSDT', 'CRVBTC',
+                'DOTUSDT', 'DOTBTC',
+                'HBARUSDT', 'HBARBTC',
+                'HNTUSDT', 'HNTBTC',
+                'IPUSDT', 'IPBTC',
+                'INJUSDT', 'INJBTC',
+                'IOTAUSDT', 'IOTABTC',
+                'LINKUSDT', 'LINKBTC',
+                'LTCUSDT', 'LTCBTC',
+                'NEARUSDT', 'NEARBTC',
+                'PAXGUSDT', 'PAXGBTC',
+                'QNTUSDT', 'QNTBTC',
+                'SEIUSDT', 'SEIBTC',
+                'SCRTUSDT', 'SCRTBTC',
+                'SNXUSDT', 'SNXBTC',
+                'TIAUSDT', 'TIABTC',
+                'TAOUSDT', 'TAOBTC',
+                'UNIUSDT', 'UNIBTC',
+                'ZILUSDT', 'ZILBTC',
+                'ZECUSDT', 'ZECBTC',
+                'XRPUSDT', 'XRPBTC'
+            ]);
+            const [newPair, setNewPair] = useState('');
+            const [data, setData] = useState({});
+            const [loading, setLoading] = useState(true);
+            const [lastUpdate, setLastUpdate] = useState(null);
+            const [autoRefresh, setAutoRefresh] = useState(true);
+            const [sortByScore, setSortByScore] = useState(false);
+            const [unavailablePairs, setUnavailablePairs] = useState([]);
+
+            const timeframes = [
+                { label: '15m', interval: '15m' },
+                { label: '1h', interval: '1h' },
+                { label: '4h', interval: '4h' },
+                { label: '1d', interval: '1d' },
+                { label: '1w', interval: '1w' }
+            ];
+
+            // Calculate score for a crypto pair (excluding BTCUSDT)
+            const calculateScore = (symbol) => {
+                if (symbol === 'BTCUSDT' || !symbol.includes('USDT') || symbol === '---DIVIDER---') {
+                    return null; // No score for BTC, BTC pairs, or divider
+                }
+
+                // Extract base symbol (e.g., ETH from ETHUSDT)
+                const baseSymbol = symbol.replace('USDT', '');
+                const btcPair = baseSymbol + 'BTC';
+                const usdtPair = symbol;
+
+                let score = 0;
+                let breakdown = {
+                    btcusdt: { score: 0, details: {} },
+                    usdt: { score: 0, details: {} },
+                    btcpair: { score: 0, details: {} }
+                };
+
+                // BTCUSDT scoring (50 weight total)
+                const btcData = data['BTCUSDT'];
+                if (btcData) {
+                    if (btcData['15m']?.signal === 'green') {
+                        breakdown.btcusdt.details['15m'] = '+20';
+                        breakdown.btcusdt.score += 20;
+                    } else if (btcData['15m']?.signal === 'red') {
+                        breakdown.btcusdt.details['15m'] = '-20';
+                        breakdown.btcusdt.score -= 20;
+                    }
+
+                    if (btcData['1h']?.signal === 'green') {
+                        breakdown.btcusdt.details['1h'] = '+9';
+                        breakdown.btcusdt.score += 9;
+                    } else if (btcData['1h']?.signal === 'red') {
+                        breakdown.btcusdt.details['1h'] = '-9';
+                        breakdown.btcusdt.score -= 9;
+                    }
+
+                    if (btcData['4h']?.signal === 'green') {
+                        breakdown.btcusdt.details['4h'] = '+7';
+                        breakdown.btcusdt.score += 7;
+                    } else if (btcData['4h']?.signal === 'red') {
+                        breakdown.btcusdt.details['4h'] = '-7';
+                        breakdown.btcusdt.score -= 7;
+                    }
+
+                    if (btcData['1d']?.signal === 'green') {
+                        breakdown.btcusdt.details['1d'] = '+7';
+                        breakdown.btcusdt.score += 7;
+                    } else if (btcData['1d']?.signal === 'red') {
+                        breakdown.btcusdt.details['1d'] = '-7';
+                        breakdown.btcusdt.score -= 7;
+                    }
+
+                    if (btcData['1w']?.signal === 'green') {
+                        breakdown.btcusdt.details['1w'] = '+7';
+                        breakdown.btcusdt.score += 7;
+                    } else if (btcData['1w']?.signal === 'red') {
+                        breakdown.btcusdt.details['1w'] = '-7';
+                        breakdown.btcusdt.score -= 7;
+                    }
+                }
+
+                // Crypto USDT pair scoring (20 weight total)
+                const usdtData = data[usdtPair];
+                if (usdtData) {
+                    if (usdtData['15m']?.signal === 'green') {
+                        breakdown.usdt.details['15m'] = '+10';
+                        breakdown.usdt.score += 10;
+                    } else if (usdtData['15m']?.signal === 'red') {
+                        breakdown.usdt.details['15m'] = '-10';
+                        breakdown.usdt.score -= 10;
+                    }
+
+                    if (usdtData['1h']?.signal === 'green') {
+                        breakdown.usdt.details['1h'] = '+5';
+                        breakdown.usdt.score += 5;
+                    } else if (usdtData['1h']?.signal === 'red') {
+                        breakdown.usdt.details['1h'] = '-5';
+                        breakdown.usdt.score -= 5;
+                    }
+
+                    if (usdtData['4h']?.signal === 'green') {
+                        breakdown.usdt.details['4h'] = '+5';
+                        breakdown.usdt.score += 5;
+                    } else if (usdtData['4h']?.signal === 'red') {
+                        breakdown.usdt.details['4h'] = '-5';
+                        breakdown.usdt.score -= 5;
+                    }
+                }
+
+                // Crypto BTC pair scoring (30 weight total)
+                const btcPairData = data[btcPair];
+                if (btcPairData) {
+                    if (btcPairData['1h']?.signal === 'green') {
+                        breakdown.btcpair.details['1h'] = '+7';
+                        breakdown.btcpair.score += 7;
+                    } else if (btcPairData['1h']?.signal === 'red') {
+                        breakdown.btcpair.details['1h'] = '-7';
+                        breakdown.btcpair.score -= 7;
+                    }
+
+                    if (btcPairData['4h']?.signal === 'green') {
+                        breakdown.btcpair.details['4h'] = '+15';
+                        breakdown.btcpair.score += 15;
+                    } else if (btcPairData['4h']?.signal === 'red') {
+                        breakdown.btcpair.details['4h'] = '-15';
+                        breakdown.btcpair.score -= 15;
+                    }
+
+                    if (btcPairData['1d']?.signal === 'green') {
+                        breakdown.btcpair.details['1d'] = '+4';
+                        breakdown.btcpair.score += 4;
+                    } else if (btcPairData['1d']?.signal === 'red') {
+                        breakdown.btcpair.details['1d'] = '-4';
+                        breakdown.btcpair.score -= 4;
+                    }
+
+                    if (btcPairData['1w']?.signal === 'green') {
+                        breakdown.btcpair.details['1w'] = '+4';
+                        breakdown.btcpair.score += 4;
+                    } else if (btcPairData['1w']?.signal === 'red') {
+                        breakdown.btcpair.details['1w'] = '-4';
+                        breakdown.btcpair.score -= 4;
+                    }
+                } else {
+                    // BTC pair data not available - add bonus based on current direction
+                    const currentScore = breakdown.btcusdt.score + breakdown.usdt.score;
+                    console.warn(`BTC pair ${btcPair} data not available for ${symbol} - applying ±15 bonus based on trend`);
+                    if (currentScore > 0) {
+                        breakdown.btcpair.score += 15;
+                        breakdown.btcpair.details['bonus'] = '+15 (no BTC pair data)';
+                    } else if (currentScore < 0) {
+                        breakdown.btcpair.score -= 15;
+                        breakdown.btcpair.details['bonus'] = '-15 (no BTC pair data)';
+                    }
+                }
+
+                score = breakdown.btcusdt.score + breakdown.usdt.score + breakdown.btcpair.score;
+                
+                // Debug log for ETHUSDT
+                if (symbol === 'ETHUSDT') {
+                    console.log('ETHUSDT Score Breakdown:');
+                    console.log('BTC/USDT:', breakdown.btcusdt);
+                    console.log('ETH/USDT:', breakdown.usdt);
+                    console.log('ETH/BTC:', breakdown.btcpair);
+                    console.log('Total Score:', score);
+                }
+
+                return score;
+            };
+
+            // Get signal category based on score
+            const getSignalCategory = (score) => {
+                if (score === null) return null;
+                if (score <= -80) return 'STRONG SHORT';
+                if (score >= -79 && score <= -50) return 'SHORT';
+                if (score >= -49 && score <= 49) return 'LEAVE';
+                if (score >= 50 && score <= 79) return 'LONG';
+                if (score >= 80) return 'HEAVY LONG';
+                return 'LEAVE';
+            };
+
+            // Get category color
+            const getCategoryColor = (category) => {
+                if (!category) return 'text-gray-500';
+                if (category === 'HEAVY LONG') return 'text-green-300';
+                if (category === 'LONG') return 'text-green-400';
+                if (category === 'LEAVE') return 'text-yellow-400';
+                if (category === 'SHORT') return 'text-red-400';
+                if (category === 'STRONG SHORT') return 'text-red-300';
+                return 'text-gray-400';
+            };
+
+            // Get category background color
+            const getCategoryBgColor = (category) => {
+                if (!category) return 'bg-gray-700';
+                if (category === 'HEAVY LONG') return 'bg-green-900';
+                if (category === 'LONG') return 'bg-green-800';
+                if (category === 'LEAVE') return 'bg-yellow-900';
+                if (category === 'SHORT') return 'bg-red-800';
+                if (category === 'STRONG SHORT') return 'bg-red-900';
+                return 'bg-gray-700';
+            };
+
+            // Get score color based on value
+            const getScoreColor = (score) => {
+                if (score === null) return 'text-gray-500';
+                if (score >= 70) return 'text-green-300';
+                if (score >= 40) return 'text-green-400';
+                if (score > 0) return 'text-green-500';
+                if (score === 0) return 'text-gray-400';
+                if (score > -40) return 'text-red-500';
+                if (score > -70) return 'text-red-400';
+                return 'text-red-300';
+            };
+
+            // Get score background color
+            const getScoreBgColor = (score) => {
+                if (score === null) return 'bg-gray-700';
+                if (score >= 70) return 'bg-green-900';
+                if (score >= 40) return 'bg-green-800';
+                if (score > 0) return 'bg-green-700';
+                if (score === 0) return 'bg-gray-700';
+                if (score > -40) return 'bg-red-700';
+                if (score > -70) return 'bg-red-800';
+                return 'bg-red-900';
+            };
+
+            // Sort pairs by score
+            const getSortedPairs = () => {
+                if (!sortByScore) return pairs;
+
+                const pairsWithScores = pairs.map(pair => ({
+                    pair,
+                    score: calculateScore(pair)
+                }));
+
+                // Separate into groups
+                const btcusdt = pairsWithScores.filter(p => p.pair === 'BTCUSDT');
+                const divider = pairsWithScores.filter(p => p.pair === '---DIVIDER---');
+                const scoredPairs = pairsWithScores.filter(p => p.score !== null && p.pair !== 'BTCUSDT' && p.pair !== '---DIVIDER---');
+                const btcPairs = pairsWithScores.filter(p => p.pair.includes('BTC') && !p.pair.includes('USDT') && p.pair !== '---DIVIDER---');
+
+                // Sort scored pairs by score (highest first)
+                scoredPairs.sort((a, b) => b.score - a.score);
+
+                // Return BTC first, divider, then scored USDT pairs sorted, then BTC pairs
+                return [
+                    ...btcusdt.map(p => p.pair),
+                    ...divider.map(p => p.pair),
+                    ...scoredPairs.map(p => p.pair),
+                    ...btcPairs.map(p => p.pair)
+                ];
+            };
+
+            const fetchAllData = async () => {
+                setLoading(true);
+                const newData = {};
+                const unavailable = [];
+
+                try {
+                    for (const pair of pairs) {
+                        if (pair === '---DIVIDER---') continue;
+                        
+                        newData[pair] = {};
+                        let hasAnyData = false;
+                        
+                        for (const tf of timeframes) {
+                            const signal = await calculateSignal(pair, tf.interval);
+                            newData[pair][tf.interval] = signal;
+                            if (signal && signal.signal !== 'gray') {
+                                hasAnyData = true;
+                            }
+                        }
+                        
+                        // If no data was received for any timeframe, mark as unavailable
+                        if (!hasAnyData) {
+                            unavailable.push(pair);
+                            console.warn(`Pair ${pair} appears to be unavailable on Binance`);
+                        }
+                    }
+
+                    setData(newData);
+                    setUnavailablePairs(unavailable);
+                    setLastUpdate(new Date());
+                } catch (error) {
+                    console.error('Error fetching data:', error);
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            useEffect(() => {
+                fetchAllData();
+            }, []);
+
+            useEffect(() => {
+                if (!autoRefresh) return;
+
+                const interval = setInterval(() => {
+                    fetchAllData();
+                }, 60000);
+
+                return () => clearInterval(interval);
+            }, [autoRefresh, pairs]);
+
+            const addPair = () => {
+                const formatted = newPair.toUpperCase().replace(/[^A-Z]/g, '');
+                if (formatted && !pairs.includes(formatted)) {
+                    setPairs([...pairs, formatted]);
+                    setNewPair('');
+                }
+            };
+
+            const removePair = (pair) => {
+                setPairs(pairs.filter(p => p !== pair));
+            };
+
+            const getSignalColor = (signal) => {
+                if (signal === 'green') return 'bg-green-500';
+                if (signal === 'red') return 'bg-red-500';
+                return 'bg-gray-400';
+            };
+
+            return (
+                <div className="min-h-screen bg-gray-900 p-6">
+                    <div className="max-w-7xl mx-auto">
+                        <div className="mb-6">
+                            <h1 className="text-3xl font-bold text-white mb-2">
+                                Crypto EMA Dashboard
+                            </h1>
+                            <p className="text-gray-400">
+                                Live tracking of 12/21 EMA crossovers and market structure analysis across multiple timeframes
+                            </p>
+                        </div>
+
+                        <div className="bg-gray-800 rounded-lg p-4 mb-6 flex flex-wrap items-center gap-4">
+                            <div className="flex items-center gap-2">
+                                <input
+                                    type="text"
+                                    value={newPair}
+                                    onChange={(e) => setNewPair(e.target.value)}
+                                    onKeyPress={(e) => e.key === 'Enter' && addPair()}
+                                    placeholder="Add pair (e.g., ADAUSDT)"
+                                    className="px-3 py-2 bg-gray-700 text-white rounded border border-gray-600 focus:outline-none focus:border-blue-500"
+                                />
+                                <button
+                                    onClick={addPair}
+                                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded"
+                                >
+                                    + Add
+                                </button>
+                            </div>
+
+                            <button
+                                onClick={fetchAllData}
+                                disabled={loading}
+                                className="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white rounded disabled:opacity-50"
+                            >
+                                {loading ? '⟳ Loading...' : '↻ Refresh'}
+                            </button>
+
+                            <label className="flex items-center gap-2 text-white">
+                                <input
+                                    type="checkbox"
+                                    checked={autoRefresh}
+                                    onChange={(e) => setAutoRefresh(e.target.checked)}
+                                    className="w-4 h-4"
+                                />
+                                Auto-refresh (1 min)
+                            </label>
+
+                            <label className="flex items-center gap-2 text-white">
+                                <input
+                                    type="checkbox"
+                                    checked={sortByScore}
+                                    onChange={(e) => setSortByScore(e.target.checked)}
+                                    className="w-4 h-4"
+                                />
+                                Sort by Score
+                            </label>
+
+                            {lastUpdate && (
+                                <span className="text-gray-400 ml-auto">
+                                    Last update: {lastUpdate.toLocaleTimeString()}
+                                </span>
+                            )}
+                        </div>
+
+                        <div className="bg-gray-800 rounded-lg p-4 mb-6">
+                            <h3 className="text-white font-semibold mb-2">Legend:</h3>
+                            <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-sm">
+                                <div>
+                                    <h4 className="text-gray-300 font-semibold mb-2">EMA Signals:</h4>
+                                    <div className="flex flex-col gap-2">
+                                        <div className="flex items-center gap-2">
+                                            <div className="w-6 h-6 bg-green-500 rounded"></div>
+                                            <span className="text-gray-300">BULLISH - 12 EMA above 21 EMA</span>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <div className="w-6 h-6 bg-red-500 rounded"></div>
+                                            <span className="text-gray-300">BEARISH - 12 EMA below 21 EMA</span>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div>
+                                    <h4 className="text-gray-300 font-semibold mb-2">Market Structure:</h4>
+                                    <div className="flex flex-col gap-2">
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-green-500 font-bold">UPTREND</span>
+                                            <span className="text-gray-400">- Higher highs & higher lows</span>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-red-500 font-bold">DOWNTREND</span>
+                                            <span className="text-gray-400">- Lower highs & lower lows</span>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-yellow-500 font-bold">CONSOLIDATION</span>
+                                            <span className="text-gray-400">- Range-bound price action</span>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div>
+                                    <h4 className="text-gray-300 font-semibold mb-2">Score System:</h4>
+                                    <div className="flex flex-col gap-1 text-xs">
+                                        <span className="text-gray-400">Weighted composite of:</span>
+                                        <span className="text-gray-400">• BTC/USDT EMAs (50 max)</span>
+                                        <span className="text-gray-400">• Pair/USDT EMAs (20 max)</span>
+                                        <span className="text-gray-400">• Pair/BTC EMAs (30 max)</span>
+                                        <div className="mt-2">
+                                            <span className="text-green-400">+100 max (all bullish)</span>
+                                            <br/>
+                                            <span className="text-red-400">-100 min (all bearish)</span>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div>
+                                    <h4 className="text-gray-300 font-semibold mb-2">Signal Categories:</h4>
+                                    <div className="flex flex-col gap-1 text-xs">
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-green-300 font-bold">HEAVY LONG</span>
+                                            <span className="text-gray-400">≥ +80</span>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-green-400 font-bold">LONG</span>
+                                            <span className="text-gray-400">+50 to +79</span>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-yellow-400 font-bold">LEAVE</span>
+                                            <span className="text-gray-400">-49 to +49</span>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-red-400 font-bold">SHORT</span>
+                                            <span className="text-gray-400">-79 to -50</span>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-red-300 font-bold">STRONG SHORT</span>
+                                            <span className="text-gray-400">≤ -80</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        {unavailablePairs.length > 0 && (
+                            <div className="bg-yellow-900 border border-yellow-700 rounded-lg p-4 mb-6">
+                                <h3 className="text-yellow-400 font-semibold mb-2">⚠️ Unavailable Pairs:</h3>
+                                <p className="text-yellow-300 text-sm">
+                                    The following pairs could not be loaded from Binance (may not exist or have been delisted): {' '}
+                                    <span className="font-mono">{unavailablePairs.join(', ')}</span>
+                                </p>
+                                <p className="text-yellow-500 text-xs mt-2">
+                                    Check the browser console (F12) for detailed error messages.
+                                </p>
+                            </div>
+                        )}
+
+                        <div className="bg-gray-800 rounded-lg overflow-hidden">
+                            <div className="overflow-x-auto">
+                                <table className="w-full">
+                                    <thead>
+                                        <tr className="bg-gray-700">
+                                            <th className="px-4 py-3 text-left text-white font-semibold">
+                                                Pair
+                                            </th>
+                                            {timeframes.map((tf) => (
+                                                <th key={tf.interval} className="px-4 py-3 text-center text-white font-semibold">
+                                                    {tf.label}
+                                                </th>
+                                            ))}
+                                            <th className="px-4 py-3 text-center text-white font-semibold">
+                                                Score
+                                            </th>
+                                            <th className="px-4 py-3 text-center text-white font-semibold">
+                                                Signal
+                                            </th>
+                                            <th className="px-4 py-3 text-center text-white font-semibold">
+                                                Action
+                                            </th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {getSortedPairs().map((pair, idx) => {
+                                            // Skip divider rows
+                                            if (pair === '---DIVIDER---') {
+                                                return (
+                                                    <tr key={pair} className="bg-gray-600">
+                                                        <td colSpan={timeframes.length + 4} className="px-4 py-1"></td>
+                                                    </tr>
+                                                );
+                                            }
+                                            
+                                            return (
+                                            <tr key={pair} className={idx % 2 === 0 ? 'bg-gray-800' : 'bg-gray-750'}>
+                                                <td className="px-4 py-3 text-white font-medium">
+                                                    {pair}
+                                                </td>
+                                                {timeframes.map((tf) => {
+                                                    const signal = data[pair]?.[tf.interval];
+                                                    const isLoading = !signal || signal.signal === 'gray';
+                                                    
+                                                    return (
+                                                        <td key={tf.interval} className="px-4 py-3">
+                                                            <div className="flex flex-col items-center">
+                                                                {isLoading ? (
+                                                                    <div className="w-full py-2 rounded bg-gray-600">
+                                                                        <div className="text-center text-white text-sm font-semibold">
+                                                                            ...
+                                                                        </div>
+                                                                    </div>
+                                                                ) : (
+                                                                    <>
+                                                                        <div className={`w-full py-2 rounded ${getSignalColor(signal.signal)}`}>
+                                                                            <div className="text-center text-white text-sm font-semibold">
+                                                                                {signal.signal === 'green' ? 'BULLISH' : 'BEARISH'}
+                                                                            </div>
+                                                                        </div>
+                                                                        {signal.structure && (
+                                                                            <div className="text-xs font-semibold mt-1" style={{
+                                                                                color: signal.structure === 'uptrend' ? '#10b981' : 
+                                                                                       signal.structure === 'downtrend' ? '#ef4444' : '#fbbf24'
+                                                                            }}>
+                                                                                {signal.structure.toUpperCase()}
+                                                                            </div>
+                                                                        )}
+                                                                        {signal.trend && signal.trend !== 'N/A' && (
+                                                                            <div className="text-xs text-gray-300 mt-1 text-center">
+                                                                                {signal.trend}
+                                                                            </div>
+                                                                        )}
+                                                                        {signal.ema12 && signal.ema21 && (
+                                                                            <div className="text-xs text-gray-500 mt-1">
+                                                                                12: {signal.ema12.toFixed(2)}<br/>
+                                                                                21: {signal.ema21.toFixed(2)}
+                                                                            </div>
+                                                                        )}
+                                                                    </>
+                                                                )}
+                                                            </div>
+                                                        </td>
+                                                    );
+                                                })}
+                                                <td className="px-4 py-3 text-center">
+                                                    {(() => {
+                                                        const score = calculateScore(pair);
+                                                        if (score === null) {
+                                                            return <span className="text-gray-500">-</span>;
+                                                        }
+                                                        return (
+                                                            <div className={`inline-block px-3 py-1 rounded font-bold ${getScoreBgColor(score)} ${getScoreColor(score)}`}>
+                                                                {score > 0 ? '+' : ''}{score}
+                                                            </div>
+                                                        );
+                                                    })()}
+                                                </td>
+                                                <td className="px-4 py-3 text-center">
+                                                    {(() => {
+                                                        const score = calculateScore(pair);
+                                                        const category = getSignalCategory(score);
+                                                        if (!category) {
+                                                            return <span className="text-gray-500">-</span>;
+                                                        }
+                                                        return (
+                                                            <div className={`inline-block px-3 py-2 rounded font-bold text-xs ${getCategoryBgColor(category)} ${getCategoryColor(category)}`}>
+                                                                {category}
+                                                            </div>
+                                                        );
+                                                    })()}
+                                                </td>
+                                                <td className="px-4 py-3 text-center">
+                                                    <button
+                                                        onClick={() => removePair(pair)}
+                                                        className="p-1 hover:bg-gray-600 rounded text-gray-400 hover:text-white"
+                                                    >
+                                                        ✕
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                        );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        {loading && pairs.length > 0 && (
+                            <div className="text-center mt-4 text-gray-400">
+                                Loading data...
+                            </div>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        ReactDOM.render(<CryptoEMADashboard />, document.getElementById('root'));
+    </script>
+</body>
+</html>
